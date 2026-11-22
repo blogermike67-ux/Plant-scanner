@@ -1,12 +1,21 @@
+require("dotenv").config();
 const express = require("express");
+const mysql = require("mysql2");
+const nodemailer = require("nodemailer");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const cookieParser = require("cookie-parser");
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 
-// Read .env from the SAME folder as server.js (works from any terminal folder, no dotenv needed)
+// ======================================================================
+//  .env LOADER (reads .env from the SAME folder as server.js, also handles
+//  files saved as UTF-16 by Notepad). Runs BEFORE mysql / smtp are created.
+// ======================================================================
 const envPath = path.join(__dirname, ".env");
 if (fs.existsSync(envPath)) {
   const raw = fs.readFileSync(envPath);
-  // Notepad can save as UTF-16 ("Unicode"); decode that too
   let text = (raw[0] === 0xFF && raw[1] === 0xFE) ? raw.toString("utf16le") : raw.toString("utf8");
   text = text.replace(/^\uFEFF/, "");
 
@@ -25,15 +34,264 @@ if (fs.existsSync(envPath)) {
 }
 console.log(".env file found:", fs.existsSync(envPath), "| key loaded:", !!process.env.GEMINI_API_KEY);
 
+// ======================================================================
+//  MYSQL + EMAIL (Brevo)
+// ======================================================================
+const db = mysql.createConnection({
+  port: process.env.DB_PORT,
+  host: process.env.DB_HOST,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_DATABASE
+});
+db.connect((error) => {
+  if (error) console.error("failed to connect to mysql:", error);
+  else console.log("mysql connected");
+});
+const dbp = db.promise();
+
+const transport = nodemailer.createTransport({
+  host: "smtp-relay.brevo.com",
+  port: 587,
+  secure: false,
+  auth: {
+    user: process.env.BREVO_USER,
+    pass: process.env.BREVO_PASS
+  }
+});
+transport.verify()
+  .then(() => console.log("SMTP is ready"))
+  .catch(error => console.error("SMTP failed:", error));
+
+// ======================================================================
+//  APP SETUP
+// ======================================================================
 const app = express();
 
 app.use(express.json({ limit: "15mb" }));            // photos arrive as base64, so allow big bodies
+app.use(cookieParser());
 const publicDir = path.join(__dirname, "public");
-app.use(express.static(publicDir)); // only the public folder is served, so .env and server.js stay private
+
+// ----------------------------------------------------------------------
+//  PAGES THAT NEED LOGIN. The server adds the login pop-up (auth.js) to
+//  each of them automatically, so you cannot forget it on a page.
+//  Add any new page name here (lowercase).
+// ----------------------------------------------------------------------
+const PROTECTED_PAGES = [
+  "plantai.html", "scan.html", "doctor.html", "pests.html", "pets.html",
+  "combat.html", "compat.html", "scans.html", "results.html"
+];
+// auth.js is found even if it was put next to server.js instead of inside public/
+app.get("/auth.js", (req, res, next) => {
+  const inPublic = path.join(publicDir, "auth.js");
+  const besideServer = path.join(__dirname, "auth.js");
+  const file = fs.existsSync(inPublic) ? inPublic : (fs.existsSync(besideServer) ? besideServer : null);
+  if (!file) {
+    console.error("auth.js NOT FOUND. Put it in the public folder: " + inPublic);
+    return next();
+  }
+  res.set("Cache-Control", "no-cache");
+  res.type("js").sendFile(file);
+});
+
+app.get("/:page", (req, res, next) => {
+  if (!PROTECTED_PAGES.includes(req.params.page.toLowerCase())) return next();
+  fs.readFile(path.join(publicDir, req.params.page), "utf8", (err, html) => {
+    if (err) return next();
+    if (!html.includes("auth.js")) {
+      html = html.includes("</body>")
+        ? html.replace("</body>", '<script src="auth.js"></script></body>')
+        : html + '<script src="auth.js"></script>';
+    }
+    res.set("Cache-Control", "no-cache");
+    res.type("html").send(html);
+  });
+});
+
+// html and js are never cached, so a new version always shows up right away
+app.use(express.static(publicDir, {
+  setHeaders: (res, filePath) => {
+    if (/\.(js|html)$/i.test(filePath)) res.set("Cache-Control", "no-cache");
+  }
+})); // only the public folder is served, so .env and server.js stay private
 
 // open the home page at http://localhost:3000/
 app.get("/", (req, res) => {
   res.sendFile(path.join(publicDir, "index.html"));
+});
+
+// ======================================================================
+//  AUTH: register, login, logout, who am I
+// ======================================================================
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) console.error("JWT_SECRET is missing in .env, login will not work");
+
+function setLogin(res, user) {
+  const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: "30d" });
+  res.cookie("token", token, {
+    httpOnly: true,                                   // JavaScript on the page cannot read it
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",    // https only when deployed
+    maxAge: 30 * 24 * 60 * 60 * 1000                  // stays logged in for 30 days
+  });
+}
+
+const cleanText = (v, max) => String(v || "").trim().slice(0, max);
+
+// ---------- REGISTER ----------
+app.post("/auth/register", async (req, res) => {
+  try {
+    const fname = cleanText(req.body.fname, 80);
+    const fsurname = cleanText(req.body.fsurname, 80);
+    const femail = cleanText(req.body.femail, 190).toLowerCase();
+    const fpassword = String(req.body.fpassword || "");
+
+    if (!fname || !fsurname || !femail || !fpassword) {
+      return res.status(400).json({ error: "Please fill in every box." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(femail)) {
+      return res.status(400).json({ error: "That email does not look right." });
+    }
+    if (fpassword.length < 6) {
+      return res.status(400).json({ error: "Password must be at least 6 characters." });
+    }
+
+    const [exists] = await dbp.query("SELECT id FROM users WHERE femail = ?", [femail]);
+    if (exists.length) {
+      return res.status(409).json({ error: "This email is already registered. Please log in." });
+    }
+
+    const hash = await bcrypt.hash(fpassword, 10);     // never store the plain password
+    const [r] = await dbp.query(
+      "INSERT INTO users (fname, fsurname, femail, fpassword) VALUES (?,?,?,?)",
+      [fname, fsurname, femail, hash]
+    );
+    const user = { id: r.insertId, fname, fsurname, femail };
+    setLogin(res, user);
+    res.status(201).json({ user });
+
+    // welcome email: runs after the answer, so a mail problem never blocks sign up
+    transport.sendMail({
+      from: process.env.EMAIL_FROM,
+      to: femail,
+      subject: "Welcome to Luvplant",
+      text: `Hi ${fname}, your Luvplant account is ready. Your scans are now saved to your account.`
+    }).catch(e => console.error("welcome email failed:", e.message));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// ---------- LOGIN ----------
+app.post("/auth/login", async (req, res) => {
+  try {
+    const femail = cleanText(req.body.femail, 190).toLowerCase();
+    const fpassword = String(req.body.fpassword || "");
+    if (!femail || !fpassword) return res.status(400).json({ error: "Enter your email and password." });
+
+    const [rows] = await dbp.query(
+      "SELECT id, fname, fsurname, femail, fpassword FROM users WHERE femail = ?", [femail]
+    );
+    const u = rows[0];
+    const ok = u && await bcrypt.compare(fpassword, u.fpassword);
+    if (!ok) return res.status(401).json({ error: "Wrong email or password." });   // same message for both cases
+
+    const user = { id: u.id, fname: u.fname, fsurname: u.fsurname, femail: u.femail };
+    setLogin(res, user);
+    res.json({ user });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// ---------- LOGOUT / WHO AM I ----------
+app.post("/auth/logout", (req, res) => {
+  res.clearCookie("token");
+  res.json({ ok: true });
+});
+
+async function requireAuth(req, res, next) {
+  try {
+    const { id } = jwt.verify(req.cookies.token || "", JWT_SECRET);
+    const [rows] = await dbp.query("SELECT id, fname, fsurname, femail FROM users WHERE id = ?", [id]);
+    if (!rows.length) return res.status(401).json({ error: "Please log in." });
+    req.user = rows[0];
+    next();
+  } catch {
+    res.status(401).json({ error: "Please log in." });
+  }
+}
+
+// every visit renews the 30 days, so active users stay logged in (auto login)
+app.get("/auth/me", requireAuth, (req, res) => {
+  setLogin(res, req.user);
+  res.json({ user: req.user });
+});
+
+// ======================================================================
+//  EVERY /api route below this line needs a logged-in user
+//  (scans, identify, chat, pest, compat)
+// ======================================================================
+app.use("/api", requireAuth);
+
+// ======================================================================
+//  SCAN HISTORY (per user)
+// ======================================================================
+app.get("/api/scans", async (req, res) => {
+  try {
+    const [rows] = await dbp.query(
+      "SELECT id, thumb, result, created_at FROM scans WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+      [req.user.id]
+    );
+    const scans = rows.map(r => ({
+      id: r.id,
+      image: r.thumb,
+      result: JSON.parse(r.result),
+      date: new Date(r.created_at).toLocaleString()
+    }));
+    res.json({ scans });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Could not load your scans." });
+  }
+});
+
+app.post("/api/scans", async (req, res) => {
+  try {
+    const { image, result } = req.body;
+    if (typeof image !== "string" || !image.startsWith("data:image/") || image.length > 600000) {
+      return res.status(400).json({ error: "Bad image." });
+    }
+    if (!result || typeof result !== "object") return res.status(400).json({ error: "Bad result." });
+
+    const name = String(result.plant?.name || "Unknown plant").slice(0, 150);
+    const [r] = await dbp.query(
+      "INSERT INTO scans (user_id, plant_name, thumb, result) VALUES (?,?,?,?)",
+      [req.user.id, name, image, JSON.stringify(result)]
+    );
+    // keep only the newest 20 scans per user
+    await dbp.query(
+      `DELETE FROM scans WHERE user_id = ? AND id NOT IN
+         (SELECT id FROM (SELECT id FROM scans WHERE user_id = ? ORDER BY id DESC LIMIT 20) t)`,
+      [req.user.id, req.user.id]
+    );
+    res.status(201).json({ id: r.insertId });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Could not save the scan." });
+  }
+});
+
+app.delete("/api/scans/:id", async (req, res) => {
+  try {
+    await dbp.query("DELETE FROM scans WHERE id = ? AND user_id = ?", [Number(req.params.id), req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Could not delete the scan." });
+  }
 });
 
 // ======================================================================
@@ -44,12 +302,29 @@ app.get("/", (req, res) => {
 const MODELS = [process.env.GEMINI_MODEL, "gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"].filter(Boolean);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-// Tries each model. If one is busy (500/503) it waits and retries, then moves to the next model.
+// Tries each model. If one is busy (500/503) it waits a little and retries, then moves to the next model.
 // Never throws: returns { ok:true, text } or { ok:false, status, error }
+//
+// SPEED:
+//  - the same request (same photo / same two plants) is answered from memory instantly
+//  - "thinking" is switched off, which makes Gemini answer much faster
+//    (if a model refuses that setting, it is switched off automatically)
+let thinkingOff = true;
+const answerCache = new Map();
+const CACHE_MAX = 200;
+
 async function callGemini(body) {
+  const key = body.systemInstruction
+    ? null                                          // chat answers are never cached
+    : crypto.createHash("sha1").update(JSON.stringify(body)).digest("hex");
+  if (key && answerCache.has(key)) return { ok: true, text: answerCache.get(key) };
+
   let lastStatus = 500, lastMessage = "", busy = false;
   for (const model of MODELS) {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const payload = { ...body, generationConfig: { ...(body.generationConfig || {}) } };
+      if (thinkingOff) payload.generationConfig.thinkingConfig = { thinkingBudget: 0 };
+
       const r = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
         {
@@ -58,20 +333,30 @@ async function callGemini(body) {
             "Content-Type": "application/json",
             "x-goog-api-key": process.env.GEMINI_API_KEY
           },
-          body: JSON.stringify(body)
+          body: JSON.stringify(payload)
         }
       );
       const d = await r.json();
       if (r.ok) {
-        return { ok: true, text: d.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "" };
+        const text = d.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "";
+        if (key && text) {
+          if (answerCache.size >= CACHE_MAX) answerCache.delete(answerCache.keys().next().value);
+          answerCache.set(key, text);
+        }
+        return { ok: true, text };
       }
       lastStatus = r.status;
       lastMessage = d.error?.message || "";
       console.log(`Gemini ${model} attempt ${attempt + 1}: ${r.status} ${lastMessage.slice(0, 80)}`);
 
+      if (r.status === 400 && thinkingOff && /think/i.test(lastMessage)) {   // model does not accept the speed setting
+        thinkingOff = false;
+        attempt--;                                   // retry the same model without it
+        continue;
+      }
       if ([500, 503, 429].includes(r.status)) busy = true;
       if (r.status === 503 || r.status === 500) {   // busy: wait a little, then retry the same model
-        await sleep(1500 * (attempt + 1));
+        await sleep(800 * (attempt + 1));
         continue;
       }
       if (r.status === 404 || r.status === 429) break;   // unknown model or its quota is used: next model
@@ -154,7 +439,7 @@ const PROMPT = `You are a plant pathologist and a friendly gardening teacher. Lo
   "common_pests": ["3 to 4 pests that often attack this plant"],
   "fun_facts": ["3 surprising, true, short facts"]
 }
-"confidence" is a number from 0 to 100 for how sure you are. Use simple words everywhere. Never invent facts: if you do not know something, use null. If the photo is not a plant, reply {"is_plant": false}.`;
+"confidence" is a number from 0 to 100 for how sure you are. Use simple words everywhere and keep every item short (one line each). Never invent facts: if you do not know something, use null. If the photo is not a plant, reply {"is_plant": false}.`;
 
 app.post("/api/identify", async (req, res) => {
   try {
@@ -201,7 +486,7 @@ app.post("/api/chat", async (req, res) => {
       return res.status(400).json({ error: "No question sent" });
     }
     const system = DOCTOR_PROMPT + (plant ? ` The person is asking about this plant: ${String(plant).slice(0, 80)}.` : "");
-    const out = await callGemini({ systemInstruction: { parts: [{ text: system }] }, contents });
+    const out = await callGemini({ systemInstruction: { parts: [{ text: system }] }, contents, generationConfig: { maxOutputTokens: 500 } });
     if (!out.ok) return res.status(out.status).json({ error: out.error });
     res.json({ reply: out.text.trim() });
   } catch (err) {

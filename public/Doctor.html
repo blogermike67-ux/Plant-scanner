@@ -15,7 +15,7 @@ button,input,textarea{font:inherit}
 nav{display:flex;align-items:center;justify-content:space-between;padding:18px 40px;border-bottom:1px solid #e8eeea}
 .logo{display:flex;align-items:center;gap:8px;font-size:22px;font-weight:600;color:var(--dark)}
 .logo .i{width:28px;height:28px;color:var(--green)}
-nav ul{display:flex;gap:28px;list-style:none;font-size:14px}
+nav ul{display:flex;gap:28px;list-style:none;align-items:center;font-size:14px}
 nav li a.on{color:var(--deep);font-weight:600;border-bottom:2px solid var(--green);padding-bottom:4px}
 
 .wrap{max-width:1180px;margin:0 auto;padding:28px 40px;display:grid;grid-template-columns:320px 1fr;gap:36px;height:calc(100vh - 73px)}
@@ -60,14 +60,14 @@ label{font-size:13px;font-weight:500;margin-top:6px}
 <nav>
   <a class="logo" href="index.html"><svg class="i" viewBox="0 0 24 24"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>Luvplant</a>
   <ul>
-     <li><a href="index.html">Home</a></li>
-		<li><a href="Doctor.html">Doctor</a></li>
-        <li><a href="combat.html">growing plants together</a></li>
-        <li><a href="pets.html">pets</a></li>
-		<li><a href="index.html">Home</a></li>
-        <li><a href="about.html">About</a></li>
-        <li><a href="#">Features</a></li>
-        <li><a href="#">Help</a></li>
+    <li><a href="index.html">Home</a></li>
+    <li><a href="Doctor.html">Doctor</a></li>
+    <li><a href="combat.html">growing plants together</a></li>
+    <li><a href="pets.html">pets</a></li>
+    <li><a href="about.html">About</a></li>
+    <li><a href="#">Features</a></li>
+    <li><a href="#">Help</a></li>
+    <li class="authNav"><button type="button" id="signInBtn" style="background:#146c3c;color:#fff;border:0;border-radius:999px;padding:6px 16px;font:500 13px Poppins,system-ui,sans-serif;cursor:pointer;white-space:nowrap" onclick="if(window.openSignIn){openSignIn()}else{alert('auth.js did not load. Put auth.js inside the public folder, then reload with Ctrl+F5.')}">Sign in</button></li>
   </ul>
 </nav>
 
@@ -100,6 +100,7 @@ label{font-size:13px;font-weight:500;margin-top:6px}
   </section>
 </main>
 
+<script src="auth.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const log = $("log"), msg = $("msg"), send = $("send"), plant = $("plant");
@@ -145,11 +146,19 @@ async function ask(text){
   log.scrollTop = log.scrollHeight;
 
   try {
+    // only the last 10 messages are sent: a shorter request is answered faster
     const r = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: history, plant: plant.value.trim() })
+      body: JSON.stringify({ messages: history.slice(-10), plant: plant.value.trim() })
     });
+    if (r.status === 401) {                       // not logged in: auth.js shows the sign in box
+      wait.remove();
+      history.pop(); save();
+      log.lastElementChild && log.lastElementChild.remove();   // take the unsent question off the screen
+      msg.value = text;
+      return;
+    }
     const data = await r.json();
     wait.remove();
     if (!r.ok) { bubble(data.error || "Something went wrong. Try again.", "bot err"); history.pop(); save(); return; }

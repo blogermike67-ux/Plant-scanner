@@ -17,7 +17,7 @@ button:disabled{opacity:.6;cursor:wait}
 nav{display:flex;align-items:center;justify-content:space-between;padding:20px 40px;border-bottom:1px solid rgba(255,255,255,.1)}
 .logo{display:flex;align-items:center;gap:8px;font-size:22px;font-weight:600}
 .logo .i{width:28px;height:28px;color:var(--leaf)}
-nav ul{display:flex;gap:28px;list-style:none;font-size:14px;color:#cfe3d6}
+nav ul{display:flex;gap:28px;list-style:none;align-items:center;font-size:14px;color:#cfe3d6}
 nav li a.on{color:#fff;font-weight:600;border-bottom:2px solid var(--leaf);padding-bottom:4px}
 
 main{max-width:1000px;margin:0 auto;padding:44px 28px 70px}
@@ -65,13 +65,13 @@ h1{font-family:Fraunces,serif;font-size:clamp(34px,5vw,52px);line-height:1.08;te
   <a class="logo" href="index.html"><svg class="i" viewBox="0 0 24 24"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>Luvplant</a>
   <ul>
     <li><a href="index.html">Home</a></li>
-		<li><a href="Doctor.html">Doctor</a></li>
-        <li><a href="combat.html">growing plants together</a></li>
-        <li><a href="pets.html">pets</a></li>
-		<li><a href="index.html">Home</a></li>
-        <li><a href="about.html">About</a></li>
-        <li><a href="#">Features</a></li>
-        <li><a href="#">Help</a></li>
+    <li><a href="Doctor.html">Doctor</a></li>
+    <li><a href="combat.html">growing plants together</a></li>
+    <li><a href="pets.html">pets</a></li>
+    <li><a href="about.html">About</a></li>
+    <li><a href="#">Features</a></li>
+    <li><a href="#">Help</a></li>
+    <li class="authNav"><button type="button" id="signInBtn" style="background:#146c3c;color:#fff;border:0;border-radius:999px;padding:6px 16px;font:500 13px Poppins,system-ui,sans-serif;cursor:pointer;white-space:nowrap" onclick="if(window.openSignIn){openSignIn()}else{alert('auth.js did not load. Put auth.js inside the public folder, then reload with Ctrl+F5.')}">Sign in</button></li>
   </ul>
 </nav>
 
@@ -95,6 +95,7 @@ h1{font-family:Fraunces,serif;font-size:clamp(34px,5vw,52px);line-height:1.08;te
   <div id="res"></div>
 </main>
 
+<script src="auth.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const p1 = $("p1"), p2 = $("p2"), go = $("go"), status = $("status"), res = $("res");
@@ -160,11 +161,19 @@ function show(r){
   res.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+// answers already looked up in this browser tab show instantly (no waiting for the AI)
+const seen = new Map();
+
 async function check(){
-  const a = p1.value.trim(), b = p2.value.trim();
+  // lower case + trimmed, so "Tomato" and "tomato " count as the same pair
+  const a = p1.value.trim().toLowerCase(), b = p2.value.trim().toLowerCase();
   if (!a || !b) { setStatus("Type both plants first.", true); return; }
+
+  const key = a + "|" + b;
+  if (seen.has(key)) { setStatus(""); show(seen.get(key)); return; }
+
   go.disabled = true;
-  setStatus("Asking the garden expert...");
+  setStatus("Asking the garden expert... this takes a few seconds");
   res.innerHTML = "";
   try {
     const r = await fetch("/api/compat", {
@@ -172,12 +181,14 @@ async function check(){
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ plant1: a, plant2: b })
     });
+    if (r.status === 401) { setStatus("Please sign in to check plants.", true); return; }
     const data = await r.json();
     if (!r.ok) { setStatus(data.error || "Something went wrong.", true); return; }
     if (data.result && data.result.is_valid === false) {
       setStatus("One of these doesn't look like a plant. Check the spelling and try again.", true);
       return;
     }
+    seen.set(key, data.result);
     setStatus("");
     show(data.result);
   } catch {
