@@ -56,7 +56,7 @@
   #cameraFeed{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:1}
   .focus{position:absolute;inset:16% 12%;width:76%;height:68%;z-index:2}
   .phoneWrap small{display:block;margin-top:12px;font-size:12px;color:var(--muted)}
-
+  
   .scan>*{min-width:0}
   @media(max-width:820px){
     nav{padding:14px 16px;flex-wrap:wrap;gap:10px}
@@ -84,14 +84,14 @@
   <nav>
     <a class="logo" href="index.html"><svg class="i"><use href="#leaf"/></svg>Luvplant</a>
     <ul>
-      <li><a href="index.html">Home</a></li>
-      <li><a href="Doctor.html">Doctor</a></li>
-      <li><a href="combat.html">growing plants together</a></li>
-      <li><a href="pets.html">pets</a></li>
-      <li><a href="about.html">About</a></li>
-      <li><a href="#">Features</a></li>
-      <li><a href="#">Help</a></li>
-    <li class="authNav"><button type="button" id="signInBtn" style="background:#146c3c;color:#fff;border:0;border-radius:999px;padding:6px 16px;font:500 13px Poppins,system-ui,sans-serif;cursor:pointer;white-space:nowrap" onclick="if(window.openSignIn){openSignIn()}else{alert('Sign in is not ready yet. Restart the server (node server.js), then reload the page with Ctrl+F5.')}">Sign in</button></li>
+       <li><a href="index.html">Home</a></li>
+		<li><a href="Doctor.html">Doctor</a></li>
+        <li><a href="combat.html">growing plants together</a></li>
+        <li><a href="pets.html">pets</a></li>
+		<li><a href="index.html">Home</a></li>
+        <li><a href="about.html">About</a></li>
+        <li><a href="#">Features</a></li>
+        <li><a href="#">Help</a></li>
       <li><a class="user" href="scans.html" title="Your scans"><svg class="i" style="width:18px;height:18px"><use href="#user"/></svg></a></li>
     </ul>
   </nav>
@@ -142,8 +142,22 @@
       </aside>
     </div>
   </main>
+  <div id="form">
+ <button id ="register">Register</button>
+  <button id ="login">Login</button>
+  <label id="lname">Name</label>
+  <input type="text" id="name" placeholder="First Name"required><br><br><br><br>
+   <label id="sname">Surname</label>
+   <input type="text" id="surname"placeholder="Surname"required>
+    <label id="lPassword">Password</label>
+    <input type="password" id="Password"placeholder="password"required><br><br>
+	 <label id="Email">Email</label>
+	 <input type="email" id="email"placeholder="Email"required>
+	 <button id="submit">register</button>
+  </div>
+  
+  
 
-<script src="auth.js"></script>
 <script>
 let currentFile = null;
 
@@ -254,23 +268,28 @@ box.addEventListener("drop", (e) => {
 const identifyBtn = document.getElementById("identify");
 const answer = document.getElementById("answer");
 
-// shrinks the photo before it is sent: a phone photo can be 5 MB or more, 1024px is plenty for the AI
-// and uploads many times faster. One helper makes both the big copy (for the AI) and the small copy (history).
-function shrink(file, maxSide, quality){
+function fileToDataURL(file){
   return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// small copy of the photo so localStorage doesn't fill up
+function makeThumb(file){
+  return new Promise((resolve) => {
     const img = new Image();
-    const url = URL.createObjectURL(file);
     img.onload = () => {
-      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const scale = Math.min(1, 400 / Math.max(img.width, img.height));
       const c = document.createElement("canvas");
-      c.width = Math.round(img.width * scale);
-      c.height = Math.round(img.height * scale);
+      c.width = img.width * scale;
+      c.height = img.height * scale;
       c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      resolve(c.toDataURL("image/jpeg", quality));
+      resolve(c.toDataURL("image/jpeg", 0.7));
     };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Could not read the image")); };
-    img.src = url;
+    img.src = URL.createObjectURL(file);
   });
 }
 
@@ -280,27 +299,15 @@ identifyBtn.addEventListener("click", async () => {
     return;
   }
   identifyBtn.disabled = true;
-  answer.textContent = "Preparing your photo...";
+  answer.textContent = "Identifying...";
 
   try {
-    // make both copies at the same time
-    const [image, thumb] = await Promise.all([
-      shrink(currentFile, 1024, 0.8),   // sent to the AI
-      shrink(currentFile, 400, 0.7)     // saved in the history
-    ]);
-    answer.textContent = "Identifying... this takes a few seconds";
+    const image = await fileToDataURL(currentFile);
     const response = await fetch("/api/identify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image })
     });
-
-    // not logged in: auth.js already showed the login box
-    if (response.status === 401) {
-      answer.textContent = "Please log in to scan your plant.";
-      return;
-    }
-
     const data = await response.json();
 
     if (!response.ok) {
@@ -313,22 +320,8 @@ identifyBtn.addEventListener("click", async () => {
       return;
     }
 
-    // save to the user's account (MySQL) so the history follows them on any device
-    let savedId = null;
-    try {
-      const saveRes = await fetch("/api/scans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image: thumb, result: data.result })
-      });
-      if (saveRes.ok) savedId = (await saveRes.json()).id;
-    } catch (e) {
-      console.warn("Could not save the scan to your account:", e);
-    }
-
-    // keep a local copy so results.html can open it straight away
     const scans = JSON.parse(localStorage.getItem("scans") || "[]");
-    scans.unshift({ id: savedId, image: thumb, result: data.result, date: new Date().toLocaleString() });
+    scans.unshift({ image: await makeThumb(currentFile), result: data.result, date: new Date().toLocaleString() });
     localStorage.setItem("scans", JSON.stringify(scans.slice(0, 20)));
     localStorage.setItem("open", "0");
     location.href = "results.html";
@@ -339,6 +332,48 @@ identifyBtn.addEventListener("click", async () => {
     identifyBtn.disabled = false;
   }
 });
+
+//sign in And login form//
+const register = document.getElementById("register")
+const login = document.getElementById("login")
+const lname = document.getElementById("lname")
+const fname = document.getElementById("name").value.trim();
+const sname = document.getElementById("sname")
+const fsurname = document.getElementById("surname").value.trim();
+const lpassword = document.getElementById("lpassword")
+const fpassword = document.getElementById("Password").value.trim();
+const Email = document.getElementById("Email");
+const femail = document.getElementById("email").value.trim();
+const submit = document.getElementById("submit")
+
+submit.addEventListener("click",async()=>{
+if(!name.trim() || !surname.trim() ||!password.trim()){
+console.log("fill in the search boxies");
+}
+try{
+const regbutton = await fetch("/reg/v2",{
+
+               method: "POST",
+			   hearder:{
+			   "content-Type":"application/json"
+			   },
+		"body":JSON.stringify({
+		fname,fsurname,fpassword,femail
+		})  
+});
+const data = await regbutton();
+if(!regbutton.ok){
+throw new Error("register button error");
+}
+console.log(data);
+console.log("successful formed");
+
+}catch(error){
+console.error(error);
+}
+
+});
+
 </script>
 </body>
 </html>
