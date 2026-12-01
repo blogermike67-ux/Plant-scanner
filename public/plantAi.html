@@ -71,7 +71,19 @@
     .row button{min-width:130px}
     .phone{height:380px;max-width:260px;margin:0 auto}
   }
-  </style>
+  
+  /* ---------- loading indicator ---------- */
+  .loader{display:flex;align-items:center;flex-wrap:wrap;gap:12px 14px;padding:14px 16px;border:2px solid #cfe3d6;border-radius:14px;background:#f3fbf5;text-align:left}
+  .spin{width:28px;height:28px;border-radius:50%;border:4px solid #cfe3d6;border-top-color:#22a65a;animation:spin .8s linear infinite;flex:none}
+  .ltxt{flex:1;min-width:170px}
+  .ltxt b{display:block;font-size:14px;font-weight:600;color:#0b2118}
+  .ltxt small{font-size:12px;color:#5d6b63}
+  .lbar{flex-basis:100%;height:6px;border-radius:999px;background:#e3ede7;overflow:hidden}
+  .lbar i{display:block;height:100%;width:40%;border-radius:999px;background:#22a65a;animation:slide 1.3s ease-in-out infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @keyframes slide{0%{margin-left:-40%}100%{margin-left:100%}}
+  @media(prefers-reduced-motion:reduce){.spin,.lbar i{animation-duration:4s}}
+</style>
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute">
@@ -82,7 +94,7 @@
   </svg>
 
   <nav>
-    <a class="logo" href="index.html"><svg class="i"><use href="#leaf"/></svg>Luvplant ddhddj</a>
+    <a class="logo" href="index.html"><svg class="i"><use href="#leaf"/></svg>Luvplant</a>
     <ul>
       <li><a href="index.html">Home</a></li>
       <li><a href="Doctor.html">Doctor</a></li>
@@ -91,7 +103,6 @@
       <li><a href="about.html">About</a></li>
       <li><a href="#">Features</a></li>
       <li><a href="#">Help</a></li>
-    <li class="authNav"><button type="button" id="signInBtn" style="background:#146c3c;color:#fff;border:0;border-radius:999px;padding:6px 16px;font:500 13px Poppins,system-ui,sans-serif;cursor:pointer;white-space:nowrap" onclick="if(window.openSignIn){openSignIn()}else{alert('Sign in is not ready yet. Restart the server (node server.js), then reload the page with Ctrl+F5.')}">Sign in</button></li>
       <li><a class="user" href="scans.html" title="Your scans"><svg class="i" style="width:18px;height:18px"><use href="#user"/></svg></a></li>
     </ul>
   </nav>
@@ -143,9 +154,38 @@
     </div>
   </main>
 
-<script src="auth.js"></script>
 <script>
 let currentFile = null;
+
+// ---------- LOADING INDICATOR: spinner + message that changes + seconds counter ----------
+let loadTimer = null;
+function startLoading(box, stages){
+  stopLoading();
+  box.className = "";
+  box.innerHTML = '<div class="loader"><span class="spin"></span><div class="ltxt"><b></b><small></small></div><div class="lbar"><i></i></div></div>';
+  const b = box.querySelector("b"), s = box.querySelector("small");
+  const t0 = Date.now();
+  const tick = () => {
+    const sec = Math.floor((Date.now() - t0) / 1000);
+    let msg = stages[0][1];
+    for (const [from, text] of stages) if (sec >= from) msg = text;
+    b.textContent = msg;
+    s.textContent = sec + " s";
+  };
+  tick();
+  loadTimer = setInterval(tick, 500);
+}
+function stopLoading(){ if (loadTimer) { clearInterval(loadTimer); loadTimer = null; } }
+// wakes the server up while the visitor is still choosing a photo (free hosts sleep when nobody visits)
+fetch("/health").catch(() => {});
+const SCAN_STAGES = [
+  [0,  "Preparing your photo..."],
+  [2,  "Sending your photo to the AI..."],
+  [4,  "The AI is studying your plant..."],
+  [10, "Writing your full report..."],
+  [20, "Almost there, thank you for waiting..."],
+  [35, "Taking longer than usual. The server may be waking up..."]
+];
 
 // ---------- CAMERA ----------
 const shot = document.getElementById("shot");
@@ -280,7 +320,7 @@ identifyBtn.addEventListener("click", async () => {
     return;
   }
   identifyBtn.disabled = true;
-  answer.textContent = "Preparing your photo...";
+  startLoading(answer, SCAN_STAGES);
 
   try {
     // make both copies at the same time
@@ -288,18 +328,11 @@ identifyBtn.addEventListener("click", async () => {
       shrink(currentFile, 1024, 0.8),   // sent to the AI
       shrink(currentFile, 400, 0.7)     // saved in the history
     ]);
-    answer.textContent = "Identifying... this takes a few seconds";
     const response = await fetch("/api/identify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image })
     });
-
-    // not logged in: auth.js already showed the login box
-    if (response.status === 401) {
-      answer.textContent = "Please log in to scan your plant.";
-      return;
-    }
 
     const data = await response.json();
 
@@ -313,22 +346,9 @@ identifyBtn.addEventListener("click", async () => {
       return;
     }
 
-    // save to the user's account (MySQL) so the history follows them on any device
-    let savedId = null;
-    try {
-      const saveRes = await fetch("/api/scans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image: thumb, result: data.result })
-      });
-      if (saveRes.ok) savedId = (await saveRes.json()).id;
-    } catch (e) {
-      console.warn("Could not save the scan to your account:", e);
-    }
-
-    // keep a local copy so results.html can open it straight away
+    // the history is kept in this browser (localStorage), results.html and scans.html read it from there
     const scans = JSON.parse(localStorage.getItem("scans") || "[]");
-    scans.unshift({ id: savedId, image: thumb, result: data.result, date: new Date().toLocaleString() });
+    scans.unshift({ image: thumb, result: data.result, date: new Date().toLocaleString() });
     localStorage.setItem("scans", JSON.stringify(scans.slice(0, 20)));
     localStorage.setItem("open", "0");
     location.href = "results.html";
@@ -336,6 +356,7 @@ identifyBtn.addEventListener("click", async () => {
     console.error(error);
     answer.textContent = "Could not reach the server. Is it running?";
   } finally {
+    stopLoading();
     identifyBtn.disabled = false;
   }
 });
