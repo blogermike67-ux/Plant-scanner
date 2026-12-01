@@ -76,9 +76,51 @@ const transport = nodemailer.createTransport({
     pass: process.env.BREVO_PASS
   }
 });
-transport.verify()
-  .then(() => console.log("SMTP is ready"))
-  .catch(error => console.error("SMTP failed:", error));
+// Many hosts (Render free plan, for example) BLOCK the SMTP ports 25/465/587, so email works on your
+// computer but not live. Brevo's web API uses normal https (port 443), which is never blocked.
+//   BREVO_API_KEY set  -> email is sent through the Brevo web API (works everywhere)
+//   BREVO_API_KEY empty -> email is sent through SMTP like before (fine on localhost)
+if (process.env.BREVO_API_KEY) {
+  console.log("Email: using the Brevo web API");
+} else {
+  transport.verify()
+    .then(() => console.log("SMTP is ready"))
+    .catch(error => console.error("SMTP failed (if this is a live host, it probably blocks SMTP; set BREVO_API_KEY):", error.message));
+}
+
+// one function for every email; never throws
+async function sendEmail({ to, subject, text }) {
+  const fromEmail = process.env.EMAIL_FROM;
+  if (!fromEmail) { console.error("email not sent: EMAIL_FROM is missing"); return false; }
+  try {
+    if (process.env.BREVO_API_KEY) {
+      const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": process.env.BREVO_API_KEY,
+          "Content-Type": "application/json",
+          "Accept": "application/json"
+        },
+        body: JSON.stringify({
+          sender: { name: "Luvplant", email: fromEmail },   // must be a sender verified in Brevo
+          to: [{ email: to }],
+          subject,
+          textContent: text
+        })
+      });
+      if (!r.ok) {
+        console.error("Brevo API email failed:", r.status, (await r.text()).slice(0, 200));
+        return false;
+      }
+      return true;
+    }
+    await transport.sendMail({ from: fromEmail, to, subject, text });
+    return true;
+  } catch (e) {
+    console.error("email failed:", e.message);
+    return false;
+  }
+}
 
 // ======================================================================
 //  APP SETUP
@@ -177,12 +219,11 @@ app.post("/auth/register", async (req, res) => {
     res.status(201).json({ user });
 
     // welcome email: runs after the answer, so a mail problem never blocks sign up
-    transport.sendMail({
-      from: process.env.EMAIL_FROM,
+    sendEmail({
       to: femail,
       subject: "Welcome to Luvplant",
       text: `Hi ${fname}, your Luvplant account is ready. Your scans are now saved to your account.`
-    }).catch(e => console.error("welcome email failed:", e.message));
+    });
   } catch (err) {
     if (err && err.code === 11000) {                   // two people registered the same email at the same moment
       return res.status(409).json({ error: "This email is already registered. Please log in." });
